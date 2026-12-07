@@ -15,7 +15,10 @@
  */
 package io.netty.handler.ssl;
 
+import io.netty.buffer.AbstractByteBufAllocator;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.WrappedByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -26,11 +29,14 @@ import io.netty.util.internal.StringUtil;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class SslClientHelloHandlerTest {
@@ -181,5 +187,80 @@ public class SslClientHelloHandlerTest {
         } finally {
             ch.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    public void testFragmentedClientHelloRecordsAreAggregatedOnlyOnce() {
+        // The first record carries the complete handshake header, every following record a single byte of the
+        // ClientHello. Each record must be copied into the aggregation buffer only once, otherwise the work done
+        // for every received record grows with the number of records that were received before.
+        final byte[] handshake = StringUtil.decodeHexDump(TLS_CLIENT_HELLO_HEX_PART2.substring(2));
+        final AtomicLong copiedBytes = new AtomicLong();
+        final AtomicReference<String> hostnameRef = new AtomicReference<String>();
+
+        EmbeddedChannel ch = new EmbeddedChannel(new AbstractSniHandler<Object>() {
+            @Override
+            protected Future<Object> lookup(ChannelHandlerContext ctx, String hostname) {
+                hostnameRef.set(hostname);
+                return ImmediateEventExecutor.INSTANCE.newSucceededFuture(new Object());
+            }
+
+            @Override
+            protected void onLookupComplete(ChannelHandlerContext ctx, String hostname,
+                                            Future<Object> future) {
+                // no-op
+            }
+        });
+        ch.config().setAllocator(new AbstractByteBufAllocator() {
+            @Override
+            public boolean isDirectBufferPooled() {
+                return false;
+            }
+
+            @Override
+            protected ByteBuf newHeapBuffer(int initialCapacity, int maxCapacity) {
+                return countingBuffer(Unpooled.buffer(initialCapacity, maxCapacity), copiedBytes);
+            }
+
+            @Override
+            protected ByteBuf newDirectBuffer(int initialCapacity, int maxCapacity) {
+                return countingBuffer(Unpooled.directBuffer(initialCapacity, maxCapacity), copiedBytes);
+            }
+        });
+
+        try {
+            final int firstRecordLength = 8;
+            assertFalse(ch.writeInbound(handshakeRecord(handshake, 0, firstRecordLength)));
+            for (int i = firstRecordLength; i < handshake.length - 1; i++) {
+                assertFalse(ch.writeInbound(handshakeRecord(handshake, i, 1)));
+            }
+            assertNull(hostnameRef.get());
+            assertEquals(handshake.length - 1, copiedBytes.get());
+
+            assertFalse(ch.writeInbound(handshakeRecord(handshake, handshake.length - 1, 1)));
+            assertEquals(handshake.length, copiedBytes.get());
+            assertEquals("chat4.leancloud.cn", hostnameRef.get());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    private static ByteBuf handshakeRecord(byte[] handshake, int offset, int length) {
+        ByteBuf record = Unpooled.buffer(SslUtils.SSL_RECORD_HEADER_LENGTH + length);
+        record.writeByte(SslUtils.SSL_CONTENT_TYPE_HANDSHAKE);
+        record.writeShort(0x0301);
+        record.writeShort(length);
+        record.writeBytes(handshake, offset, length);
+        return record;
+    }
+
+    private static ByteBuf countingBuffer(ByteBuf buffer, final AtomicLong copiedBytes) {
+        return new WrappedByteBuf(buffer) {
+            @Override
+            public ByteBuf writeBytes(ByteBuf src, int srcIndex, int length) {
+                copiedBytes.addAndGet(length);
+                return super.writeBytes(src, srcIndex, length);
+            }
+        };
     }
 }
